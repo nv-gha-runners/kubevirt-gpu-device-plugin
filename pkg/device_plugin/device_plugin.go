@@ -43,9 +43,9 @@ import (
 )
 
 const (
-	nvidiaVendorID = "10de"
-	pciVGAControllerClass    = "030000"
-	pci3DControllerClass     = "030200"
+	nvidiaVendorID        = "10de"
+	pciVGAControllerClass = "030000"
+	pci3DControllerClass  = "030200"
 )
 
 // Structure to hold details about Nvidia GPU Device
@@ -130,8 +130,10 @@ func createDevicePlugins(config *Config) {
 		}
 		log.Printf("DP Name %s", deviceName)
 		dp := NewGenericDevicePlugin(deviceName, "/dev/vfio/", devs, config)
+		go dp.telemetry.run(stop)
 		err := startDevicePlugin(dp)
 		if err != nil {
+			dp.telemetry.observerStatus("", "failed", "plugin_start_failed")
 			log.Printf("Error starting %s device plugin: %v", dp.deviceName, err)
 		} else {
 			devicePlugins = append(devicePlugins, dp)
@@ -191,7 +193,8 @@ func createIommuDeviceMap() {
 	deviceMap = make(map[string][]NvidiaGpuDevice)
 	bdfToIommuMap = make(map[string]string)
 	//Walk directory to discover pci devices
-	filepath.Walk(basePath, func(path string, info os.FileInfo, err error) error {
+	discoveryStatus := "complete"
+	walkErr := filepath.Walk(basePath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			log.Printf("Error accessing file path %q: %v\n", path, err)
 			return err
@@ -203,6 +206,7 @@ func createIommuDeviceMap() {
 		//Retrieve vendor for the device
 		vendorID, err := readIDFromFile(basePath, info.Name(), "vendor")
 		if err != nil {
+			discoveryStatus = "partial"
 			log.Println("Could not get vendor ID for device ", info.Name())
 			return nil
 		}
@@ -213,6 +217,7 @@ func createIommuDeviceMap() {
 			// Check if device is a GPU device
 			deviceClass, err := readIDFromFile(basePath, info.Name(), "class")
 			if err != nil {
+				discoveryStatus = "partial"
 				log.Println("Could not get class ID for device ", info.Name())
 				return nil
 			}
@@ -223,6 +228,7 @@ func createIommuDeviceMap() {
 			//Retrieve iommu group for the device
 			driver, err := readLink(basePath, info.Name(), "driver")
 			if err != nil {
+				discoveryStatus = "partial"
 				log.Println("Could not get driver for device ", info.Name())
 				return nil
 			}
@@ -232,6 +238,7 @@ func createIommuDeviceMap() {
 			}
 			iommuGroup, err := readLink(basePath, info.Name(), "iommu_group")
 			if err != nil {
+				discoveryStatus = "partial"
 				log.Println("Could not get IOMMU Group for device ", info.Name())
 				return nil
 			}
@@ -245,6 +252,7 @@ func createIommuDeviceMap() {
 			// advertise actual PCI BDFs to kubelet and provide NUMA topology.
 			deviceID, err := readIDFromFile(basePath, info.Name(), "device")
 			if err != nil {
+				discoveryStatus = "partial"
 				log.Println("Could get deviceID for PCI address ", info.Name())
 				return nil
 			}
@@ -256,6 +264,10 @@ func createIommuDeviceMap() {
 		}
 		return nil
 	})
+	if walkErr != nil {
+		discoveryStatus = "failed"
+	}
+	emitDiscoveryResult(discoveryStatus)
 }
 
 func isSupportedVfioDriver(driver string) bool {

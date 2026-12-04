@@ -40,6 +40,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -70,6 +71,8 @@ var discoverEGMDevices = discoverEGMDevicesFunc
 
 // Implements the kubernetes device plugin API
 type GenericDevicePlugin struct {
+	devsMu             sync.Mutex
+	telemetry          *healthTelemetry
 	devs               []*pluginapi.Device
 	server             *grpc.Server
 	socketPath         string
@@ -105,6 +108,7 @@ func NewGenericDevicePlugin(deviceName string, devicePath string, devices []*plu
 	}
 
 	log.Printf("device %s will be registered using name %s", deviceName, dpi.deviceRegisterName)
+	dpi.telemetry = newHealthTelemetry(deviceName, DeviceNamespace+"/"+dpi.deviceRegisterName, devices, emitGPUEvent)
 
 	return dpi
 }
@@ -272,6 +276,7 @@ func (dpi *GenericDevicePlugin) Stop() error {
 	if dpi.server == nil {
 		return nil
 	}
+	dpi.telemetry.observerStatus("", "stopped", "plugin_stopped")
 
 	// Send terminate signal to ListAndWatch()
 	dpi.term <- true
@@ -323,8 +328,9 @@ func (dpi *GenericDevicePlugin) Register() error {
 // ListAndWatch lists devices and update that list according to the health status
 func (dpi *GenericDevicePlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin_ListAndWatchServer) error {
 
-	log.Printf("[%s] ListAndWatch called, sending %d devices:", dpi.deviceName, len(dpi.devs))
-	for _, dev := range dpi.devs {
+	devices := dpi.deviceSnapshot()
+	log.Printf("[%s] ListAndWatch called, sending %d devices:", dpi.deviceName, len(devices))
+	for _, dev := range devices {
 		numaNodes := "nil"
 		if dev.Topology != nil && len(dev.Topology.Nodes) > 0 {
 			numaNodes = fmt.Sprintf("%d", dev.Topology.Nodes[0].ID)
@@ -332,30 +338,45 @@ func (dpi *GenericDevicePlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.Dev
 		log.Printf("  Device ID=%s, Health=%s, NUMA=%s", dev.ID, dev.Health, numaNodes)
 	}
 
-	s.Send(&pluginapi.ListAndWatchResponse{Devices: dpi.devs})
+	s.Send(&pluginapi.ListAndWatchResponse{Devices: devices})
 
 	for {
 		select {
 		case unhealthy := <-dpi.unhealthy:
 			log.Printf("In watch unhealthy")
-			for _, dev := range dpi.devs {
-				if unhealthy == dev.ID {
-					dev.Health = pluginapi.Unhealthy
-				}
-			}
-			s.Send(&pluginapi.ListAndWatchResponse{Devices: dpi.devs})
+			dpi.setDeviceHealth(unhealthy, pluginapi.Unhealthy, "vfio_device_path_removed")
+			s.Send(&pluginapi.ListAndWatchResponse{Devices: dpi.deviceSnapshot()})
 		case healthy := <-dpi.healthy:
 			log.Printf("In watch healthy")
-			for _, dev := range dpi.devs {
-				if healthy == dev.ID {
-					dev.Health = pluginapi.Healthy
-				}
-			}
-			s.Send(&pluginapi.ListAndWatchResponse{Devices: dpi.devs})
+			dpi.setDeviceHealth(healthy, pluginapi.Healthy, "vfio_device_path_created")
+			s.Send(&pluginapi.ListAndWatchResponse{Devices: dpi.deviceSnapshot()})
 		case <-dpi.stop:
 			return nil
 		case <-dpi.term:
 			return nil
+		}
+	}
+}
+
+// Copy mutable device state before gRPC serialization. Topology is immutable.
+func (dpi *GenericDevicePlugin) deviceSnapshot() []*pluginapi.Device {
+	dpi.devsMu.Lock()
+	defer dpi.devsMu.Unlock()
+	devices := make([]*pluginapi.Device, 0, len(dpi.devs))
+	for _, device := range dpi.devs {
+		copy := *device
+		devices = append(devices, &copy)
+	}
+	return devices
+}
+
+func (dpi *GenericDevicePlugin) setDeviceHealth(id, health, reason string) {
+	dpi.devsMu.Lock()
+	defer dpi.devsMu.Unlock()
+	for _, device := range dpi.devs {
+		if device.ID == id && device.Health != health {
+			device.Health = health
+			dpi.telemetry.healthChanged(id, health, reason)
 		}
 	}
 }
@@ -628,6 +649,9 @@ func (dpi *GenericDevicePlugin) GetPreferredAllocation(ctx context.Context, in *
 
 // Health check of GPU devices
 func (dpi *GenericDevicePlugin) healthCheck() error {
+	epoch := dpi.telemetry.beginObserver()
+	status, reason := "failed", "health_observer_setup_failed"
+	defer func() { dpi.telemetry.observerStatus(epoch, status, reason) }()
 	method := fmt.Sprintf("healthCheck(%s)", dpi.deviceName)
 	log.Printf("%s: invoked", method)
 	var pathDeviceMap = make(map[string][]string)
@@ -656,7 +680,7 @@ func (dpi *GenericDevicePlugin) healthCheck() error {
 	}
 
 	bdfToIommu := returnBdfToIommuMap()
-	for _, dev := range dpi.devs {
+	for _, dev := range dpi.deviceSnapshot() {
 		iommuID, ok := bdfToIommu[dev.ID]
 		if !ok {
 			log.Printf("%s: Unable to determine IOMMU group for device %s", method, dev.ID)
@@ -665,6 +689,7 @@ func (dpi *GenericDevicePlugin) healthCheck() error {
 		devicePath := filepath.Join(path, iommuID)
 		pathDeviceMap[devicePath] = append(pathDeviceMap[devicePath], dev.ID)
 		if _, already := watchedPaths[devicePath]; already {
+			dpi.telemetry.watchDevice(epoch, dev.ID)
 			continue
 		}
 		err = watcher.Add(devicePath)
@@ -674,13 +699,28 @@ func (dpi *GenericDevicePlugin) healthCheck() error {
 		}
 		log.Printf(" Adding Watcher to Path : %v", devicePath)
 		watchedPaths[devicePath] = struct{}{}
+		dpi.telemetry.watchDevice(epoch, dev.ID)
 	}
+	dpi.telemetry.observerStatus(epoch, "running", "health_observer_initialized")
+	watcherErrors := watcher.Errors
 
 	for {
 		select {
 		case <-dpi.stop:
+			status, reason = "stopped", "health_observer_stopped"
 			return nil
-		case event := <-watcher.Events:
+		case _, ok := <-watcherErrors:
+			// A missed filesystem event makes telemetry uncertain. Preserve the
+			// existing health decisions; a new observer epoch clears uncertainty.
+			dpi.telemetry.observerStatus(epoch, "failed", "health_observer_error")
+			if !ok {
+				watcherErrors = nil
+			}
+		case event, ok := <-watcher.Events:
+			if !ok {
+				reason = "health_observer_events_closed"
+				return nil
+			}
 			if deviceIDs, ok := pathDeviceMap[event.Name]; ok {
 				// Health in this case is if the device path actually exists
 				if event.Op == fsnotify.Create {
